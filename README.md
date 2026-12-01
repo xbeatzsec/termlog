@@ -200,10 +200,13 @@ A **manually** started recording returns you to your previous shell after `exit`
 termlog list                   # List today's sessions
 termlog list 2026-11-15        # List a specific day
 termlog show session_1_recon.log
+termlog export session_1_recon.log # Create session_1_recon.clean.log
 termlog rotate 7               # Compress older completed logs
 ```
 
-`show` removes common terminal-control sequences for a more readable text view. Rich terminal applications may still need a dedicated terminal-aware renderer for faithful playback.
+`show` prints clean text; `export` saves it next to the original for opening in an editor. Both accept `.log.gz` files and require Python 3. Export never overwrites an existing file. The original recording and timing file remain available for playback. Cleaning removes terminal control sequences and handles carriage returns and backspaces, but does not emulate a full terminal: interactive applications and complex progress displays may not reproduce exactly as seen on screen.
+
+To create a clean copy automatically when a session ends, set `export TERMLOG_CLEAN_AUTO=on` before starting it. Clean copies are excluded from `termlog list` and automatic rotation.
 
 ### Example log layout
 
@@ -228,6 +231,7 @@ Log paths are configurable. Session numbers are assigned independently of the op
 | `termlog status` | Show the current shell's recording status. |
 | `termlog list [YYYY-MM-DD]` | List available sessions for a day. |
 | `termlog show <file>` | Print a log with common ANSI sequences removed; supports compressed logs. |
+| `termlog export <file>` | Save a clean text copy alongside a raw or compressed log. |
 | `termlog rotate [days]` | Compress older, completed logs. |
 | `termlog doctor` | Check dependencies, directories, permissions, and integration. |
 | `termlog config` | Display effective configuration. |
@@ -247,6 +251,7 @@ Log paths are configurable. Session numbers are assigned independently of the op
 | `TERMLOG_BANNER_STYLE` | `detailed`, `minimal`, `off` | `detailed` |
 | `TERMLOG_COLOR` | `auto`, `always`, `never` | `auto` |
 | `TERMLOG_TAB_TITLE` | `off`, `rec` | `off` |
+| `TERMLOG_CLEAN_AUTO` | `off`, `on` | `off` |
 | `TERMLOG_DIR` | Directory for log files | `~/logs` |
 | `TERMLOG_ROTATE_DAYS` | Number of days | `7` |
 | `TERMLOG_STATE_DIR` | Private runtime state directory | Managed by TermLog |

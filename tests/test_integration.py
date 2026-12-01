@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import fcntl, os, pty, select, signal, struct, subprocess, tempfile, termios, time, unittest
+import fcntl, gzip, os, pty, select, signal, struct, subprocess, tempfile, termios, time, unittest
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -156,5 +156,30 @@ class Tests(unittest.TestCase):
         other.send('exit\n'); other.p.wait(timeout=8)
     def test_no_tty(self):
         p=self.cli('start'); self.assertNotEqual(p.returncode,0); self.assertIn('interactive terminal',p.stderr)
+
+    def test_clean_export_and_compressed_log(self):
+        d=Path(self.tmp.name)/'logs'/'2026-01-01'; d.mkdir(parents=True)
+        raw=d/'session_1_test.log'
+        data=b'\x1b[31mHello\x1b[0m\r\n\x1b]0;title\x07World\x1b]8;;url\x1b\\!\x1b]8;;\x1b\\\nprogress 1\rprogress 2\n'
+        raw.write_bytes(data)
+        self.assertEqual(self.cli('export', raw.name).returncode, 0)
+        clean=d/'session_1_test.clean.log'
+        self.assertEqual(clean.read_bytes(), b'Hello\nWorld!\nprogress 2\n')
+        self.assertNotEqual(self.cli('export', str(raw)).returncode, 0)
+        self.assertEqual(raw.read_bytes(), data)
+        clean.unlink()
+        with gzip.open(str(raw)+'.gz', 'wb') as f: f.write(data)
+        self.assertEqual(self.cli('export', str(raw)+'.gz').returncode, 0)
+        self.assertEqual(clean.read_bytes(), b'Hello\nWorld!\nprogress 2\n')
+        self.assertEqual(self.cli('show', str(raw)).stdout, clean.read_text())
+        self.assertNotIn('.clean.log', self.cli('list', '2026-01-01').stdout)
+
+    def test_automatic_clean_export(self):
+        tab=self.session([str(ROOT/'termlog'), 'start', 'clean'], TERMLOG_CLEAN_AUTO='on')
+        tab.wait_for('READY> '); tab.send('echo CLEAN_CONTENT\n'); tab.wait_for('CLEAN_CONTENT')
+        tab.send('exit\n'); tab.p.wait(timeout=8)
+        clean=next((Path(self.tmp.name)/'logs').rglob('*.clean.log'))
+        self.assertIn('CLEAN_CONTENT', clean.read_text())
+        self.assertNotIn(b'\x1b', clean.read_bytes())
 
 if __name__ == '__main__': unittest.main()

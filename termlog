@@ -9,6 +9,7 @@ TERMLOG_ROTATE_DAYS=${TERMLOG_ROTATE_DAYS:-7}
 TERMLOG_BANNER_STYLE=${TERMLOG_BANNER_STYLE:-detailed}
 TERMLOG_COLOR=${TERMLOG_COLOR:-auto}
 TERMLOG_TAB_TITLE=${TERMLOG_TAB_TITLE:-off}
+TERMLOG_CLEAN_AUTO=${TERMLOG_CLEAN_AUTO:-off}
 
 fail() { printf '[termlog] %s\n' "$*" >&2; return 1; }
 # Only private directories owned by this user can contain paths opened by script.
@@ -41,6 +42,83 @@ active_count() {
     printf '%s\n' "$n"
 }
 check_active() { setup || return 1; global_lock || return 1; local n; n=$(active_count); global_unlock; (( n > 0 )); }
+resolve_log() {
+    local f=$1
+    [[ -n $f ]] || { fail 'Specify a file.'; return 1; }
+    if [[ ! -f $f && $f != */* && -d $TERMLOG_DIR ]]; then
+        local -a matches
+        mapfile -d '' matches < <(find "$TERMLOG_DIR" -type f -name "$f" -print0)
+        (( ${#matches[@]} == 1 )) || { fail 'File not found or ambiguous name.'; return 1; }
+        f=${matches[0]}
+    fi
+    [[ -f $f ]] || { fail 'File not found.'; return 1; }
+    REPLY=$f
+}
+clean_log() {
+    command -v python3 >/dev/null || { fail 'python3 is required for clean logs.'; return 1; }
+    python3 - "$1" <<'PY'
+import gzip
+import sys
+
+path = sys.argv[1]
+opener = gzip.open if path.endswith('.gz') else open
+state = 'text'
+line = []
+cursor = 0
+out = sys.stdout.buffer
+
+def flush():
+    out.write(''.join(line).encode('utf-8', 'surrogateescape'))
+    line.clear()
+
+with opener(path, 'rt', encoding='utf-8', errors='surrogateescape', newline='') as source:
+    while True:
+        chunk = source.read(65536)
+        if not chunk:
+            break
+        for ch in chunk:
+            n = ord(ch)
+            if state == 'esc':
+                if ch == '[': state = 'csi'
+                elif ch == ']': state = 'osc'
+                elif ch in 'PX^_': state = 'string'
+                elif 0x20 <= n <= 0x2f: state = 'esc_intermediate'
+                else: state = 'text'
+            elif state == 'esc_intermediate':
+                if 0x30 <= n <= 0x7e: state = 'text'
+            elif state == 'csi':
+                if 0x40 <= n <= 0x7e: state = 'text'
+            elif state in ('osc', 'string'):
+                if ch == '\x1b': state += '_esc'
+                elif ch == '\x07' and state == 'osc': state = 'text'
+            elif state in ('osc_esc', 'string_esc'):
+                state = 'text' if ch == '\\' else state[:-4]
+            elif ch == '\x1b': state = 'esc'
+            elif ch == '\r': cursor = 0
+            elif ch == '\b': cursor = max(0, cursor - 1)
+            elif ch == '\n':
+                flush()
+                out.write(b'\n')
+                cursor = 0
+            elif ch == '\t' or n >= 0x20 and n != 0x7f:
+                if cursor < len(line): line[cursor] = ch
+                else: line.append(ch)
+                cursor += 1
+flush()
+PY
+}
+export_clean() {
+    local source=$1 output
+    output=${source%.gz}
+    if [[ $output == *.log ]]; then output=${output%.log}.clean.log; else output=$output.clean.log; fi
+    [[ $output != "$source" ]] || { fail 'Invalid output path.'; return 1; }
+    if ( set -o noclobber; exec 3> "$output" || exit 1
+         clean_log "$source" >&3 || { rm -f -- "$output"; exit 1; } ); then
+        printf '[termlog] Clean log: %s\n' "$output"
+    else
+        fail "Could not export clean log to $output (it may already exist)."
+    fi
+}
 # Strip control bytes before printing values derived from the environment or paths.
 ui_safe() { LC_ALL=C tr -cd '\40-\176'; }
 ui_width() {
@@ -165,6 +243,9 @@ start_session() {
     script -q -f -a -e --log-timing "$timing" -c ': > "$TERMLOG_READY_FILE"; exec 9>&-; "$TERMLOG_UI_EXEC" _ui-start; exec zsh -i' "$log"
     rc=$?
     [[ -f $TERMLOG_READY_FILE ]] && START_READY=1
+    if (( START_READY )) && [[ $TERMLOG_CLEAN_AUTO == on ]]; then
+        export_clean "$log" || printf '[termlog] Automatic clean export failed.\n' >&2
+    fi
     printf 'ended=%s\nexit_code=%s\nstate=ended\n' "$(date -Is)" "$rc" >> "$meta"
     rm -f -- "$TERMLOG_READY_FILE"
     unset TERMLOG_READY_FILE
@@ -193,7 +274,7 @@ rotate() {
     printf '[termlog] Compressed %s files.\n' "$count"
 }
 help_text() { cat <<'HELP'
-Usage: termlog start [name] | stop | status | list [date] | show <file>
+Usage: termlog start [name] | stop | status | list [date] | show <file> | export <file>
              rotate [days] | enable | disable | config | doctor | help
 HELP
 }
@@ -213,17 +294,11 @@ case $cmd in
     status) if [[ -n ${TERMLOG_ACTIVE:-} ]]; then printf '[termlog] Active in this shell: %s\n' "${TERMLOG_FILE:-unknown}"; else printf '[termlog] Inactive in this shell.\n'; fi ;;
     stop) if [[ -n ${TERMLOG_ACTIVE:-} ]]; then printf '[termlog] Use exit or Ctrl+D to end the recorded shell.\n'; else printf '[termlog] Inactive in this shell.\n'; fi ;;
     enable|disable) fail 'Load termlog.zsh to change the current shell state.' ;;
-    config) printf 'TERMLOG_MODE=%s\nTERMLOG_DIR=%s\nTERMLOG_STATE_DIR=%s\nTERMLOG_ROTATE_DAYS=%s\nTERMLOG_BANNER_STYLE=%s\nTERMLOG_COLOR=%s\nTERMLOG_TAB_TITLE=%s\n' "$TERMLOG_MODE" "$TERMLOG_DIR" "$TERMLOG_STATE_DIR" "$TERMLOG_ROTATE_DAYS" "$TERMLOG_BANNER_STYLE" "$TERMLOG_COLOR" "$TERMLOG_TAB_TITLE" ;;
+    config) printf 'TERMLOG_MODE=%s\nTERMLOG_DIR=%s\nTERMLOG_STATE_DIR=%s\nTERMLOG_ROTATE_DAYS=%s\nTERMLOG_BANNER_STYLE=%s\nTERMLOG_COLOR=%s\nTERMLOG_TAB_TITLE=%s\nTERMLOG_CLEAN_AUTO=%s\n' "$TERMLOG_MODE" "$TERMLOG_DIR" "$TERMLOG_STATE_DIR" "$TERMLOG_ROTATE_DAYS" "$TERMLOG_BANNER_STYLE" "$TERMLOG_COLOR" "$TERMLOG_TAB_TITLE" "$TERMLOG_CLEAN_AUTO" ;;
     doctor) setup && { command -v zsh >/dev/null || { fail 'Zsh not found.'; exit 1; }; script --help | grep -q -- --log-timing || { fail 'Incompatible script command.'; exit 1; }; printf '[termlog] Dependencies and directories OK. Terminator: %s; Zsh integration: %s\n' "${TERMINATOR_UUID:-not detected}" "${TERMLOG_ZSH_LOADED:-not detected}"; } ;;
-    list) day=${1:-$(date +%F)}; [[ $day =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { fail 'Invalid date.'; exit 1; }; if [[ -d $TERMLOG_DIR/$day ]]; then find "$TERMLOG_DIR/$day" -maxdepth 1 -type f \( -name 'session_*.log' -o -name 'session_*.log.gz' \) -print | sort; else printf '[termlog] No logs for %s.\n' "$day"; fi ;;
-    show) f=${1:-}; [[ -n $f ]] || { fail 'Specify a file.'; exit 1; }
-        if [[ ! -f $f && $f != */* && -d $TERMLOG_DIR ]]; then
-            mapfile -d '' matches < <(find "$TERMLOG_DIR" -type f -name "$f" -print0)
-            (( ${#matches[@]} == 1 )) || { fail 'File not found or ambiguous name.'; exit 1; }
-            f=${matches[0]}
-        fi
-        [[ -f $f ]] || { fail 'File not found.'; exit 1; }
-        if [[ $f == *.gz ]]; then gzip -cd -- "$f"; else cat -- "$f"; fi | sed -E 's/\x1B\[[0-9;?]*[a-zA-Z]//g; s/\r$//' ;;
+    list) day=${1:-$(date +%F)}; [[ $day =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { fail 'Invalid date.'; exit 1; }; if [[ -d $TERMLOG_DIR/$day ]]; then find "$TERMLOG_DIR/$day" -maxdepth 1 -type f \( -name 'session_*.log' -o -name 'session_*.log.gz' \) ! -name '*.clean.log' ! -name '*.clean.log.gz' -print | sort; else printf '[termlog] No logs for %s.\n' "$day"; fi ;;
+    show) resolve_log "${1:-}" && clean_log "$REPLY" ;;
+    export) resolve_log "${1:-}" && export_clean "$REPLY" ;;
     rotate) rotate "${1:-$TERMLOG_ROTATE_DAYS}" ;;
     help|-h|--help) help_text ;;
     *) fail "Unknown command: $cmd"; help_text; exit 1 ;;
